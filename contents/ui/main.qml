@@ -16,14 +16,36 @@ PlasmoidItem {
 
     property bool disableSave: false
     property bool isApplyingConfig: false
+    property bool isSaving: false
     property bool hasUnsavedChanges: false
     property bool kconfigHadData: false
+    property bool pagesInitialized: false
+    property bool backupInFlight: false
+    property bool backupPending: false
+    property bool restoreInFlight: false
+    property string lastSavedNotePages: ""
     property QQC2.TextArea textAreaInstance: null
     readonly property var fontWeights: [400, 500, 600, 700]
 
     property var pages: [""]
     property int currentPageIndex: 0
-    readonly property string pageBreakDelimiter: "\n\n--- PAGE BREAK ---\n\n"
+
+    function resolveScriptPath() {
+        var url = String(Qt.resolvedUrl("../scripts/sync_backup.py"));
+        if (url.indexOf("file://") === 0)
+            return decodeURIComponent(url.substring(7));
+
+        return url;
+    }
+
+    function shellQuote(value) {
+        return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
+    }
+
+    function appletIdString() {
+        var idStr = String(Plasmoid.id !== undefined ? Plasmoid.id : "").trim();
+        return /^\d+$/.test(idStr) ? idStr : "";
+    }
 
     function applyCurrentPageToEditor() {
         if (root.textAreaInstance) {
@@ -35,15 +57,38 @@ PlasmoidItem {
     }
 
     function writeBackupFile() {
-        var combinedText = root.pages.join(root.pageBreakDelimiter);
-        var b64Text = Qt.btoa(unescape(encodeURIComponent(combinedText)));
-        executableDataSource.connectSource("tmp=\"$HOME/.config/.plasma-custom-textnote-text.tmp.$$\" && printf '%s' '" + b64Text + "' | base64 -d > \"$tmp\" && mv -f \"$tmp\" \"$HOME/.config/plasma-custom-textnote-text.txt\"");
+        var idStr = root.appletIdString();
+        if (!idStr)
+            return;
+
+        if (root.backupInFlight) {
+            root.backupPending = true;
+            return;
+        }
+        root.backupInFlight = true;
+        var cmd = "python3 " + root.shellQuote(root.resolveScriptPath())
+            + " --applet-id " + idStr
+            + " --mode backup";
+        executableDataSource.connectSource(cmd);
+    }
+
+    function requestRestoreBackup() {
+        var idStr = root.appletIdString();
+        if (!idStr || root.restoreInFlight)
+            return;
+
+        root.restoreInFlight = true;
+        var cmd = "python3 " + root.shellQuote(root.resolveScriptPath())
+            + " --applet-id " + idStr
+            + " --mode restore";
+        executableDataSource.connectSource(cmd);
     }
 
     function initPages() {
-        if (root.isApplyingConfig) return;
+        if (root.isApplyingConfig || root.isSaving) return;
 
         var raw = Plasmoid.configuration.notePages;
+        root.lastSavedNotePages = raw || "";
         var loaded = null;
         if (raw) {
             try {
@@ -65,6 +110,7 @@ PlasmoidItem {
         var savedCurrent = Plasmoid.configuration.currentPage !== undefined ? Plasmoid.configuration.currentPage : 0;
         root.currentPageIndex = Math.min(Math.max(0, savedCurrent), root.pages.length - 1);
         root.hasUnsavedChanges = false;
+        root.pagesInitialized = true;
         applyCurrentPageToEditor();
     }
 
@@ -79,22 +125,30 @@ PlasmoidItem {
         }
     }
 
-    function saveNote() {
+    function flushConfigToDisk() {
+        if (typeof Plasmoid.configuration.writeConfig === "function")
+            Plasmoid.configuration.writeConfig();
+    }
+
+    function saveNote(runBackup) {
         if (root.disableSave) return;
         saveTimer.stop();
         syncCurrentText();
 
+        var serialized = JSON.stringify(root.pages);
         root.isApplyingConfig = true;
-        Plasmoid.configuration.notePages = JSON.stringify(root.pages);
+        root.isSaving = true;
+        root.lastSavedNotePages = serialized;
+        Plasmoid.configuration.notePages = serialized;
         Plasmoid.configuration.currentPage = root.currentPageIndex;
-        if (root.pages.length > 0) {
-            Plasmoid.configuration.noteText = root.pages[0] || "";
-        }
+        root.flushConfigToDisk();
+        root.isSaving = false;
         root.isApplyingConfig = false;
         root.kconfigHadData = true;
         root.hasUnsavedChanges = false;
 
-        writeBackupFile();
+        if (runBackup !== false)
+            writeBackupFile();
     }
 
     function switchPage(newIndex) {
@@ -152,12 +206,14 @@ PlasmoidItem {
     Connections {
         target: Plasmoid.configuration
         function onNotePagesChanged() {
-            if (root.isApplyingConfig) return;
+            if (root.isApplyingConfig || root.isSaving) return;
+            if (Plasmoid.configuration.notePages === root.lastSavedNotePages) return;
             root.initPages();
+            root.flushConfigToDisk();
             root.writeBackupFile();
         }
         function onCurrentPageChanged() {
-            if (root.isApplyingConfig) return;
+            if (root.isApplyingConfig || root.isSaving) return;
             var newIdx = Math.min(Math.max(0, Plasmoid.configuration.currentPage || 0), root.pages.length - 1);
             if (newIdx !== root.currentPageIndex) {
                 root.currentPageIndex = newIdx;
@@ -171,41 +227,48 @@ PlasmoidItem {
         engine: "executable"
         connectedSources: []
         onNewData: (sourceName, data) => {
-            disconnectSource(sourceName)
+            disconnectSource(sourceName);
 
-            if (sourceName.indexOf("plasma-custom-textnote-text.txt") !== -1 && sourceName.indexOf("cat ") !== -1 && !root.kconfigHadData) {
-                var stdout = data["stdout"] || "";
-                var b64Text = stdout.replace(/\s+/g, '');
-                if (b64Text.length > 0) {
-                    try {
-                        var decodedText = decodeURIComponent(escape(Qt.atob(b64Text)));
-                        var loadedPages = [];
-                        if (decodedText.indexOf("--- PAGE BREAK ---") !== -1) {
-                            var rawParts = decodedText.split("--- PAGE BREAK ---");
-                            for (var i = 0; i < rawParts.length; i++) {
-                                var p = rawParts[i].replace(/^[\r\n]+/, '').replace(/[\r\n]+$/, '');
-                                if (p.trim() === "--- PAGE BREAK ---") {
-                                    p = "";
-                                }
-                                loadedPages.push(p);
-                            }
-                        } else {
-                            loadedPages = [decodedText];
-                        }
-                        if (loadedPages.length > 0) {
-                            root.pages = loadedPages;
-                            root.currentPageIndex = Math.min(root.currentPageIndex, loadedPages.length - 1);
-                            root.kconfigHadData = true;
-                            root.applyCurrentPageToEditor();
-                            root.isApplyingConfig = true;
-                            Plasmoid.configuration.notePages = JSON.stringify(loadedPages);
-                            Plasmoid.configuration.currentPage = root.currentPageIndex;
-                            Plasmoid.configuration.noteText = loadedPages[0] || "";
-                            root.isApplyingConfig = false;
-                        }
-                    } catch(e) {
-                        console.log("Error decoding text note: " + e);
+            if (sourceName.indexOf("--mode backup") !== -1) {
+                root.backupInFlight = false;
+                if (root.backupPending) {
+                    root.backupPending = false;
+                    root.writeBackupFile();
+                }
+                return;
+            }
+
+            if (sourceName.indexOf("--mode restore") !== -1) {
+                root.restoreInFlight = false;
+                if (root.kconfigHadData)
+                    return;
+
+                var stdout = (data["stdout"] || "").trim();
+                if (!stdout)
+                    return;
+
+                try {
+                    var payload = JSON.parse(stdout);
+                    if (payload && Array.isArray(payload.pages) && payload.pages.length > 0) {
+                        var loadedPages = payload.pages.map(function(p) {
+                            return p === null || p === undefined ? "" : String(p);
+                        });
+                        root.pages = loadedPages;
+                        root.currentPageIndex = Math.min(root.currentPageIndex, loadedPages.length - 1);
+                        root.kconfigHadData = true;
+                        root.applyCurrentPageToEditor();
+                        var serialized = JSON.stringify(loadedPages);
+                        root.isApplyingConfig = true;
+                        root.isSaving = true;
+                        root.lastSavedNotePages = serialized;
+                        Plasmoid.configuration.notePages = serialized;
+                        Plasmoid.configuration.currentPage = root.currentPageIndex;
+                        root.flushConfigToDisk();
+                        root.isSaving = false;
+                        root.isApplyingConfig = false;
                     }
+                } catch (e) {
+                    console.log("Error restoring text note backup: " + e);
                 }
             }
         }
@@ -213,9 +276,9 @@ PlasmoidItem {
 
     Timer {
         id: saveTimer
-        interval: 500
+        interval: 2000
         onTriggered: {
-            root.saveNote()
+            root.saveNote();
         }
     }
 
@@ -261,7 +324,7 @@ PlasmoidItem {
             QQC2.TextArea {
                 id: textArea
                 width: scrollView.availableWidth
-                height: Math.max(implicitHeight, scrollView.availableHeight)
+                height: Math.max(contentHeight + topPadding + bottomPadding, scrollView.availableHeight)
                 color: Plasmoid.configuration.textColor
                 font.pixelSize: Plasmoid.configuration.textSize
                 font.family: Plasmoid.configuration.fontFamily
@@ -288,20 +351,16 @@ PlasmoidItem {
                     id: tapHandler
                     onTapped: (point) => {
                         var pos = point.position;
-                        var lineH = (textArea.lineCount > 0 && textArea.contentHeight > 0)
-                            ? (textArea.contentHeight / textArea.lineCount)
-                            : Math.max(1, textArea.font.pixelSize * 1.3);
-                        if (lineH > 0 && (pos.y > textArea.topPadding + textArea.contentHeight || textArea.text.length === 0)) {
-                            var clickedRow = Math.max(0, Math.floor((pos.y - textArea.topPadding) / lineH));
-                            var currentLastRow = Math.max(0, textArea.lineCount - 1);
-                            var linesToAdd = clickedRow - (textArea.text.length === 0 ? 0 : currentLastRow);
-                            if (linesToAdd > 0) {
-                                textArea.text = textArea.text + "\n".repeat(linesToAdd);
-                            }
+                        if (pos.y > textArea.topPadding + textArea.contentHeight || textArea.text.length === 0) {
                             textArea.cursorPosition = textArea.text.length;
                             textArea.forceActiveFocus();
                         }
                     }
+                }
+
+                onActiveFocusChanged: {
+                    if (!activeFocus && (root.hasUnsavedChanges || saveTimer.running))
+                        root.saveNote();
                 }
 
                 onTextChanged: {
@@ -312,12 +371,15 @@ PlasmoidItem {
                 }
                 Component.onCompleted: {
                     root.textAreaInstance = textArea;
-                    root.initPages();
+                    if (!root.pagesInitialized)
+                        root.initPages();
+                    else
+                        root.applyCurrentPageToEditor();
                 }
                 Component.onDestruction: {
-                    if (root.hasUnsavedChanges) {
+                    if (root.hasUnsavedChanges || saveTimer.running)
                         root.saveNote();
-                    }
+
                     root.textAreaInstance = null;
                 }
             }
@@ -459,15 +521,15 @@ PlasmoidItem {
     }
 
     Component.onCompleted: {
-        root.initPages();
-        if (!root.kconfigHadData) {
-            executableDataSource.connectSource("cat \"$HOME/.config/plasma-custom-textnote-text.txt\" 2>/dev/null | base64");
-        }
+        if (!root.pagesInitialized)
+            root.initPages();
+
+        if (!root.kconfigHadData)
+            root.requestRestoreBackup();
     }
 
     Component.onDestruction: {
-        if (root.hasUnsavedChanges) {
-            root.saveNote();
-        }
+        if (root.hasUnsavedChanges || saveTimer.running)
+            root.saveNote(false);
     }
 }

@@ -7,19 +7,34 @@ import org.kde.kirigami as Kirigami
 
 KCM.SimpleKCM {
     id: generalPage
-    
-    property string cfg_notePages: plasmoid.configuration.notePages
-    property int cfg_currentPage: plasmoid.configuration.currentPage
-    property string cfg_noteText: plasmoid.configuration.noteText
-    property color cfg_textColor: plasmoid.configuration.textColor
+
+    property string cfg_notePages: ""
+    property string cfg_notePagesDefault: ""
+    property int cfg_currentPage: 0
+    property int cfg_currentPageDefault: 0
+    property string cfg_noteText: ""
+    property string cfg_noteTextDefault: ""
+    property color cfg_textColor: "#d5acd6"
+    property color cfg_textColorDefault: "#d5acd6"
     property alias cfg_textSize: textSizeSpinBox.value
+    property int cfg_textSizeDefault: 16
     property alias cfg_bgOpacity: opacitySlider.value
-    property string cfg_fontFamily: plasmoid.configuration.fontFamily
+    property real cfg_bgOpacityDefault: 0.45
+    property string cfg_fontFamily: "Noto Sans"
+    property string cfg_fontFamilyDefault: "Noto Sans"
     property alias cfg_fontWeight: fontWeightCombo.currentIndex
+    property int cfg_fontWeightDefault: 0
 
     property var pagesList: []
     property int activePageIndex: 0
     property bool internalChange: false
+    property bool committingText: false
+    property bool uiReady: false
+
+    function saveConfig() {
+        editDebounceTimer.stop();
+        commitCurrentPageText();
+    }
 
     function initPages() {
         internalChange = true;
@@ -51,21 +66,29 @@ KCM.SimpleKCM {
         pageCombo.currentIndex = activePageIndex;
     }
 
-    function saveCurrentPage(txt) {
-        if (internalChange) return;
+    function commitCurrentPageText() {
+        if (internalChange || !uiReady) return;
+        var txt = noteTextArea.text;
+        if (pagesList.length === 0)
+            pagesList = [""];
+
+        if (pagesList[activePageIndex] === txt)
+            return;
+
+        committingText = true;
         var p = pagesList.slice();
         p[activePageIndex] = txt;
         pagesList = p;
         generalPage.cfg_notePages = JSON.stringify(p);
-        if (activePageIndex === 0) {
-            generalPage.cfg_noteText = txt;
-        }
+        committingText = false;
     }
 
     function addNewPage() {
+        editDebounceTimer.stop();
         var p = pagesList.slice();
         p[activePageIndex] = noteTextArea.text;
         p.push("");
+        committingText = true;
         pagesList = p;
         activePageIndex = pagesList.length - 1;
         refreshComboModel();
@@ -74,12 +97,15 @@ KCM.SimpleKCM {
         internalChange = false;
         generalPage.cfg_notePages = JSON.stringify(p);
         generalPage.cfg_currentPage = activePageIndex;
+        committingText = false;
     }
 
     function deleteCurrentPage() {
         if (pagesList.length <= 1) return;
+        editDebounceTimer.stop();
         var p = pagesList.slice();
         p.splice(activePageIndex, 1);
+        committingText = true;
         pagesList = p;
         activePageIndex = Math.min(activePageIndex, pagesList.length - 1);
         refreshComboModel();
@@ -88,34 +114,49 @@ KCM.SimpleKCM {
         internalChange = false;
         generalPage.cfg_notePages = JSON.stringify(p);
         generalPage.cfg_currentPage = activePageIndex;
-        if (pagesList.length > 0) {
-            generalPage.cfg_noteText = pagesList[0] || "";
-        }
+        committingText = false;
     }
 
     function selectPage(idx) {
         if (idx < 0 || idx >= pagesList.length || idx === activePageIndex) return;
+        editDebounceTimer.stop();
         var p = pagesList.slice();
         p[activePageIndex] = noteTextArea.text;
+        committingText = true;
         pagesList = p;
         generalPage.cfg_notePages = JSON.stringify(p);
         activePageIndex = idx;
         generalPage.cfg_currentPage = idx;
+        committingText = false;
         internalChange = true;
         noteTextArea.text = pagesList[idx] || "";
         internalChange = false;
     }
-    
+
+    onCfg_notePagesChanged: {
+        if (uiReady && !internalChange && !committingText)
+            initPages();
+    }
+
+    onCfg_fontFamilyChanged: {
+        if (uiReady)
+            fontFamilyCombo.syncFromConfig();
+    }
+
+    Timer {
+        id: editDebounceTimer
+        interval: 150
+        onTriggered: generalPage.commitCurrentPageText()
+    }
+
     Kirigami.FormLayout {
-        anchors.fill: parent
-        
         RowLayout {
-            Kirigami.FormData.label: "Text Color:"
+            Kirigami.FormData.label: i18n("Text Color:")
             
             Rectangle {
                 id: colorPreview
-                width: 50
-                height: 30
+                Layout.preferredWidth: 50
+                Layout.preferredHeight: 30
                 border.color: "gray"
                 border.width: 1
                 radius: 3
@@ -134,7 +175,7 @@ KCM.SimpleKCM {
         
         ColorDialog {
             id: colorDialog
-            title: "Choose Text Color"
+            title: i18n("Choose Text Color")
             selectedColor: generalPage.cfg_textColor
             onAccepted: {
                 generalPage.cfg_textColor = selectedColor
@@ -143,7 +184,7 @@ KCM.SimpleKCM {
         
         QQC2.SpinBox {
             id: textSizeSpinBox
-            Kirigami.FormData.label: "Text Size:"
+            Kirigami.FormData.label: i18n("Text Size:")
             from: 8
             to: 48
             stepSize: 1
@@ -151,14 +192,20 @@ KCM.SimpleKCM {
 
         QQC2.ComboBox {
             id: fontFamilyCombo
-            Kirigami.FormData.label: "Font Family:"
+            Kirigami.FormData.label: i18n("Font Family:")
             readonly property var sortedFamilies: Qt.fontFamilies().sort()
             model: sortedFamilies
             Layout.fillWidth: true
-            Component.onCompleted: {
+            displayText: currentIndex >= 0
+                ? currentText
+                : (generalPage.cfg_fontFamily.length > 0
+                    ? i18n("%1 (missing)", generalPage.cfg_fontFamily)
+                    : i18n("Select a font…"))
+            function syncFromConfig() {
                 var idx = sortedFamilies.indexOf(generalPage.cfg_fontFamily);
-                if (idx >= 0) currentIndex = idx;
+                currentIndex = idx;
             }
+            Component.onCompleted: syncFromConfig()
             onActivated: {
                 generalPage.cfg_fontFamily = currentText
             }
@@ -166,7 +213,7 @@ KCM.SimpleKCM {
 
         QQC2.ComboBox {
             id: fontWeightCombo
-            Kirigami.FormData.label: "Font weight:"
+            Kirigami.FormData.label: i18n("Font weight:")
             model: [
                 i18n("Normal"),
                 i18n("Medium"),
@@ -176,7 +223,7 @@ KCM.SimpleKCM {
         }
         
         RowLayout {
-            Kirigami.FormData.label: "Background Opacity:"
+            Kirigami.FormData.label: i18n("Background Opacity:")
             
             QQC2.Slider {
                 id: opacitySlider
@@ -234,13 +281,22 @@ KCM.SimpleKCM {
             selectByMouse: true
             Layout.minimumHeight: Kirigami.Units.gridUnit * 12
             implicitHeight: Math.max(Layout.minimumHeight, contentHeight + topPadding + bottomPadding)
+            onActiveFocusChanged: {
+                if (!activeFocus && !generalPage.internalChange) {
+                    editDebounceTimer.stop();
+                    generalPage.commitCurrentPageText();
+                }
+            }
             onTextChanged: {
-                generalPage.saveCurrentPage(text);
+                if (!generalPage.internalChange)
+                    editDebounceTimer.restart();
             }
         }
     }
 
     Component.onCompleted: {
         generalPage.initPages();
+        fontFamilyCombo.syncFromConfig();
+        generalPage.uiReady = true;
     }
 }
